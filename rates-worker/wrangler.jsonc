@@ -1,0 +1,10 @@
+{
+  "name": "specmob-rates",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  // The day's rates are published in the afternoon, so this runs at 17:10 UTC.
+  "triggers": { "crons": ["10 17 * * *"] },
+  "vars": { "API_URL": "https://YOUR-NEW-API.onrender.com" },
+  "observability": { "enabled": true }
+}

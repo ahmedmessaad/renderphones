@@ -1,0 +1,4 @@
+tools/sheets/
+__pycache__/
+# phone data and store links stay off GitHub
+db/

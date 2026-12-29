@@ -1,0 +1,27 @@
+# Render reads this file when you choose New > Blueprint.
+services:
+  - type: web
+    name: specmob-api-new
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: api
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
+      - key: DATABASE_URL
+        sync: false
+      - key: INTERNAL_API_KEY
+        generateValue: true
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: ANALYTICS_SALT
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://specmob.com,https://www.specmob.com
+      # 1 = test mode: unchecked links are shown and nothing may be indexed. Set to 0 for the launch.
+      - key: PREVIEW
+        value: "1"
