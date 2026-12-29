@@ -491,7 +491,10 @@ class Catalog:
             if p["screen_size"] and q["screen_size"]:
                 d += abs(p["screen_size"] - q["screen_size"])
             d += abs((p["release_ts"] or 0) - (q["release_ts"] or 0)) / 31_557_600 * 0.5
-            return d + (1.5 if bool(p["is_foldable"]) != bool(q["is_foldable"]) else 0) + (0 if q["_buyable"] else 1)
+            d += 1.5 if bool(p["is_foldable"]) != bool(q["is_foldable"]) else 0
+            # Rivals the target buyers can order come first: a US link, then any link.
+            sold = {o["scope"] for o in q["_offers"]}
+            return d + (0 if q["_buyable"] else 0.5) + (0 if "us" in sold else 0.7 if sold else 1.5)
 
         pool = sorted((q for q in self.phones.values() if q["id"] != p["id"] and q["_publishable"]), key=lambda q: (distance(q), q["id"]))
         out, seen = [], defaultdict(int)
