@@ -21,7 +21,7 @@ services:
       - key: ANALYTICS_SALT
         generateValue: true
       - key: CORS_ORIGINS
-        value: https://specmob.com,https://www.specmob.com
+        value: https://specmob.com,https://www.specmob.com,https://specmob-site.ahmedmessaad99.workers.dev
       # 1 = test mode: unchecked links are shown and nothing may be indexed. Set to 0 for the launch.
       - key: PREVIEW
         value: "1"

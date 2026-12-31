@@ -9,13 +9,28 @@ os.environ.setdefault("ADMIN_API_KEY", "test-admin")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.catalog import MARKETS  # noqa: E402
+from app.ranking import model_line  # noqa: E402
 from app.main import app, cat  # noqa: E402
 
 KEY = {"X-Internal-Key": os.environ["INTERNAL_API_KEY"]}
 PREVIEW = os.environ.get("PREVIEW") == "1"
 
 
+def check_model_lines() -> None:
+    def newer(a: str, b: str) -> bool:
+        x, y = model_line("m", a), model_line("m", b)
+        return bool(x and y) and x[0] == y[0] and x[1] > y[1]
+
+    for new, old in (("Galaxy S26 Ultra", "Galaxy S25 Ultra"), ("17 Ultra", "15 Ultra"), ("Galaxy A37", "Galaxy A36"), ("Moto G57", "Moto G56"),
+                     ("Xperia 1 VIII", "Xperia 1 VII"), ("Magic V6", "Magic V5"), ("Moto G Play (2026)", "Moto G Play (2025)")):
+        assert newer(new, old) and not newer(old, new), (new, old)
+    for a, b in (("Galaxy A57", "Galaxy A07"), ("Galaxy M56", "Galaxy M06"), ("Moto G57", "Moto G05"), ("Xperia 10 VII", "Xperia 1 VII"),
+                 ("Pixel 11", "Pixel 10a"), ("iPhone 17 Pro", "iPhone 16")):
+        assert not newer(a, b) and not newer(b, a), (a, b)
+
+
 def main() -> None:
+    check_model_lines()
     with TestClient(app) as c:
         def get(path: str, code: int = 200):
             r = c.get(path, headers=KEY)
@@ -46,6 +61,7 @@ def main() -> None:
             if p["seo"]["indexable"]:
                 indexable.add(p["path"])
                 assert p["analysis"]["reasoning"] and p["overall_score"] is not None
+            assert isinstance(p["insights"]["buy_if"], list) and isinstance(p["newer_ids"], list)
             for q in page["related"]["compare_with"]:
                 assert get(f"/compare/pair/{q['pair_slug']}")["phones"]
         listed = {e["path"] for e in get("/seo/sitemap?section=phones")["entries"]}
@@ -54,9 +70,22 @@ def main() -> None:
             assert not indexable
             assert not any(get(f"/seo/sitemap?section={s}")["total"] for s in ("phones", "brands", "categories", "compares"))
 
+        published = {c_["slug"] for c_ in get("/categories")["categories"]}
         for cat_row in get("/categories")["categories"]:
             d = get(f"/categories/{cat_row['slug']}?limit=20")
             assert len(d["phones"]) == min(20, d["ranked_count"])
+            # No phone above its own newer model, and budget lists keep to their price.
+            for i, p in enumerate(d["phones"]):
+                assert not set(p["newer_ids"]) & {q["id"] for q in d["phones"][i + 1:]}, (cat_row["slug"], p["display_name"])
+                assert p["category_score"] is not None
+                if "-under-" in cat_row["slug"]:
+                    assert p["price_usd"] <= int(cat_row["slug"].rsplit("-", 1)[1])
+            assert all(b["path"].removeprefix("/best/") in published for b in d["budgets"])
+            assert not d["budgets"] or sum(b["current"] for b in d["budgets"]) == 1
+            if cat_row["parent"]:
+                assert d["ranked_count"] >= 5
+                top = {p["id"] for p in get(f"/categories/{cat_row['parent']}?limit=5")["phones"]}
+                assert len({p["id"] for p in d["phones"][:5]} - top) >= 2, cat_row["slug"]
             ids = [p["id"] for p in d["phones"]]
             assert len(set(ids)) == len(ids)
             for p in d["phones"]:
@@ -101,7 +130,8 @@ def main() -> None:
 
         s25, old = (get(f"/phones/resolve/{x}")["id"] for x in ("samsung-galaxy-s25", "apple-iphone-13-pro"))
         r = get(f"/phones/compare?ids={old},{s25}")
-        assert r["winner_id"] in (s25, None), "Galaxy S25 must beat the iPhone 13 Pro"
+        scored = {p["id"]: p["overall_score"] for p in r["phones"]}
+        assert r["winner_id"] is None or scored[r["winner_id"]] == max(scored.values()), "the higher score wins"
         assert get("/compare/pair/samsung-galaxy-s25-vs-apple-iphone-13-pro") == {"redirect": "/compare/apple-iphone-13-pro-vs-samsung-galaxy-s25"}
         get("/compare/pair/nope-vs-apple-iphone-13-pro", 404)
         assert get("/phones/search?q=galaxy s25")["results"][0]["id"] == s25

@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from . import data
 from .catalog import Catalog, market_for, step, steps
 from .categories import ALIASES, CATEGORIES, GROUPS, category_path, price_band
+from .ranking import cap_brands, order
 from .config import settings
 from .tradein import estimate_trade_in
 
@@ -92,7 +93,7 @@ async def lifespan(_: FastAPI):
         flush()
 
 
-app = FastAPI(title="Specmob API", version="5.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Specmob API", version="5.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 _hits: dict[str, deque] = defaultdict(deque)
 OPEN_PATHS = {"/", "/health", "/health/db"}
 
@@ -385,6 +386,14 @@ SOFT = {
     "fast_charging": lambda p: min(10, (p["fast_charging_w"] or 0) / 10),
     "wireless_charging": lambda p: min(10, (p["_detail"]["wireless_charging_w"] or 0) / 5),
 }
+REASONS = {"camera": "camera-phones", "battery": "battery-life-phones", "performance": "gaming-phones", "gaming": "gaming-phones"}
+
+
+def _why(p: dict, soft: list[str]) -> str | None:
+    """One fact about the first priority that has one."""
+    return next(filter(None, (CATEGORIES[REASONS[s]]["reason"](p) for s in soft if s in REASONS)), None)
+
+
 PICK_TIERS = {"s": (1000, None), "a": (700, 1000), "b": (400, 700), "c": (200, 400), "d": (0, 200)}
 
 
@@ -406,7 +415,7 @@ def recommend(priorities: str = "", tier: Optional[str] = None, budget: Optional
         mode, tier = "range", None
 
     def run(low: float | None) -> list[tuple[float, dict]]:
-        found = []
+        fit: dict[int, float] = {}
         for p in c.top:
             price = p["price_usd"]
             if not p["_buyable"] or price is None or price < (low or 0) or (max_price and price > max_price) or (below and price >= below):
@@ -416,15 +425,9 @@ def recommend(priorities: str = "", tier: Optional[str] = None, budget: Optional
             values = [SOFT[s](p) for s in soft]
             if any(v is None for v in values):
                 continue
-            found.append((sum(values) / len(values) if values else p["overall_score"], p))
-        found.sort(key=lambda r: (-r[0], -r[1]["_value"], r[1]["id"]))
-        seen: dict[str, int] = defaultdict(int)
-        out = []
-        for r in found:
-            seen[r[1]["brand_slug"]] += 1
-            if seen[r[1]["brand_slug"]] <= 2:
-                out.append(r)
-        return out[:limit]
+            fit[p["id"]] = sum(values) / len(values) if values else p["overall_score"]
+        ranked = order([p for p in c.top if p["id"] in fit], lambda p: (fit[p["id"]],))
+        return [(fit[p["id"]], p) for p in cap_brands(ranked)[:limit]]
 
     rows, low = run(min_price), min_price
     widened = False
@@ -433,12 +436,14 @@ def recommend(priorities: str = "", tier: Optional[str] = None, budget: Optional
         widened = bool(rows)
     phones = []
     for value, p in rows:
-        weak = min(((p[f"{a}_score"], a) for a in ("camera", "performance", "battery", "display", "build") if p[f"{a}_score"] is not None), default=None)
+        # A score of 7 or more is not a weakness.
+        weak = min(((p[f"{a}_score"], a) for a in ("camera", "performance", "battery", "display", "build")
+                    if p[f"{a}_score"] is not None and p[f"{a}_score"] < 7), default=None)
         over = mode == "dial" and budget < 2000 and p["price_usd"] > budget
         lines = {"battery": "battery life", "build": "durability", "display": "the screen"}
         phones.append({
             **c.card(p), "match_score": round(min(value, 10), 1) if soft else None, "over_budget": over,
-            "in_requested_budget": not widened, "reason": CATEGORIES["battery-life-phones"]["reason"](p) if "battery" in soft else None,
+            "in_requested_budget": not widened, "reason": _why(p, soft),
             "tradeoff_line": f"Costs ${p['price_usd'] - budget:,.0f} more than your budget." if over
             else f"Its weakest area is {lines.get(weak[1], weak[1])}, at {weak[0]:.1f}/10." if weak else None,
         })
@@ -529,12 +534,12 @@ def brands(compact: bool = False, featured: int = Query(0, ge=0, le=24), per_bra
 def brand(slug: str):
     c, b = cat(), _brand(slug)
     phones = b["_phones"]
-    ranked = sorted((p for p in phones if p["overall_score"] is not None), key=lambda p: -p["_value"])
+    ranked = order([p for p in phones if p["overall_score"] is not None], lambda p: (p["overall_score"],))
     lists = []
-    for s, cfg in CATEGORIES.items():
-        mine = [r["position"] for r in c.ranked[s] if r["brand_slug"] == b["brand_slug"]]
-        if mine:
-            lists.append({"slug": s, "ranked": len(mine), "best_rank": min(mine), "title": cfg["title"], "path": category_path(s)})
+    for s, rows in c.ranked.items():
+        mine = [r["position"] for r in rows if r["brand_slug"] == b["brand_slug"]]
+        if mine and "cap" not in CATEGORIES[s]:
+            lists.append({"slug": s, "ranked": len(mine), "best_rank": min(mine), "title": CATEGORIES[s]["title"], "path": category_path(s)})
     lists.sort(key=lambda x: x["best_rank"])
     others = [x for x in c.brands if x is not b]
     near = sorted(others, key=lambda x: abs(x["phone_count"] - b["phone_count"]))[:3]
@@ -565,15 +570,16 @@ def brand_phones(slug: str, request: Request):
 @app.get("/categories")
 def categories():
     c = cat()
-    return {"categories": [{"slug": s, "title": cfg["title"], "description": cfg["description"], "path": category_path(s),
-                            "ranked_count": len(c.ranked[s]), "indexable": c.category_indexable(s)} for s, cfg in CATEGORIES.items()],
+    return {"categories": [{"slug": s, "title": CATEGORIES[s]["title"], "description": CATEGORIES[s]["description"], "path": category_path(s),
+                            "ranked_count": len(rows), "indexable": c.category_indexable(s), "parent": CATEGORIES[s].get("parent")}
+                           for s, rows in c.ranked.items()],
             "groups": GROUPS}
 
 
 @app.get("/categories/{slug}")
 def category(slug: str, limit: int = Query(10, ge=1, le=100)):
     real = ALIASES.get(slug, slug)
-    if real not in CATEGORIES:
+    if real not in cat().ranked:
         raise HTTPException(404, "Category not found.")
     return cat().category(real, limit, slug if real != slug else None)
 
@@ -598,8 +604,10 @@ def best_hub():
 @app.get("/discover/compare-landing")
 def compare_landing():
     c, matchups, groups = cat(), [], []
-    for s, cfg in CATEGORIES.items():
-        top, head = c.ranked[s], {"slug": s, "title": cfg["title"]}
+    for s, top in c.ranked.items():
+        if "cap" in CATEGORIES[s]:
+            continue
+        head = {"slug": s, "title": CATEGORIES[s]["title"]}
         if len(top) >= 3:
             groups.append({"category": head, "phones": top[:4]})
         if len(top) >= 2:
@@ -617,7 +625,7 @@ def sitemap(section: str, page: int = Query(1, ge=1), page_size: int = Query(500
     elif section == "brands":
         rows = [{"path": b["path"], "lastmod": b["updated_at"]} for b in c.brands if b["_indexable"]]
     elif section == "categories":
-        rows = [{"path": category_path(s), "lastmod": c.category(s, 1, None)["updated_at"]} for s in CATEGORIES if c.category_indexable(s)]
+        rows = [{"path": category_path(s), "lastmod": c.category(s, 1, None)["updated_at"]} for s in c.ranked if c.category_indexable(s)]
     elif section == "compares":
         rows = [] if settings.preview else [{"path": path, "lastmod": c.dates[path]}
                                             for path in (c.pair([c.phones[a], c.phones[b]], "curated")["path"] for a, b in c.curated)]
@@ -669,6 +677,7 @@ def tradein(body: TradeIn):
         raise HTTPException(422, "We have no checked price for this phone yet, so we cannot estimate its trade-in value.")
     tier = next(k for k, (low, _) in PICK_TIERS.items() if price >= low)
     band = price_band(price) or "phones-under-700"
+    band = band if band in cat().ranked else "phones-under-700"
     return {
         "phone_id": p["id"], "brand": p["brand"], "name": p["name"], "display_name": p["display_name"], "baseline_price": price,
         "baseline_variant": {k: chosen[k] for k in ("id", "ram_gb", "storage_gb")} if chosen else None, "price_basis": p["price_basis"],

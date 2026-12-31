@@ -10,8 +10,9 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from . import score as formula
-from .categories import CATEGORIES, GROUPS, category_path, price_band
+from .categories import BUDGETS, CATEGORIES, GROUPS, MIN_BUDGET_PHONES, MIN_NEW_IN_TOP_FIVE, category_path, price_band
 from .config import MIN_COMPARE_SESSIONS, MIN_RANKED_INDEXABLE, MIN_VIEW_SESSIONS, settings
+from .ranking import cap_brands, mark_newer, order
 
 MARKETS = ("us", "uk", "de")
 REGION_OF = {"us": "US", "uk": "GB", "de": "DE"}
@@ -85,6 +86,7 @@ class Catalog:
         eu = {e["phone_id"]: e for e in raw["eu_label"]}
         self.verdicts = {(v["phone_id"], v["market"]): v for v in raw["verdicts"]}
         self.ready = {(r["phone_id"], r["market"]): r for r in raw["readiness"]}
+        self.texts = {t["phone_id"]: t for t in raw.get("texts") or []}
         self.views = {v["phone_id"]: v["sessions"] for v in raw["views"]}
         self.scored_at = max((s["computed_at"] for s in raw["scores"]), default=None)
         hints = {h["phone_id"]: h["usd"] for h in raw["price_hints"]} if settings.preview else {}
@@ -121,8 +123,8 @@ class Catalog:
         self.by_slug = {(p["brand_slug"], p["slug"]): p for p in self.phones.values()}
         self.by_full = {p["full_slug"]: p for p in self.phones.values()}
         self.newest = sorted(self.phones.values(), key=lambda p: (-(p["release_ts"] or 0), p["id"]))
-        self.top = sorted((p for p in self.phones.values() if p["overall_score"] is not None),
-                          key=lambda p: (-p["_value"], p["id"]))
+        mark_newer(list(self.phones.values()))
+        self.top = order([p for p in self.phones.values() if p["overall_score"] is not None], lambda p: (p["overall_score"],))
 
         self.curated = {tuple(sorted((c["phone_a"], c["phone_b"]))): c for c in raw["curated"]
                         if c["phone_a"] in self.phones and c["phone_b"] in self.phones}
@@ -132,10 +134,10 @@ class Catalog:
         for b in raw["best_pages"]:
             if b["market"] == "us" and b["phone_id"] in self.phones:
                 self.pages[b["slug"]].append(b)
-        self.ranked = {slug: self._rank(slug) for slug in CATEGORIES}
+        self.ranked = self._lists()
         self.ranks_of = defaultdict(list)
         for slug, rows in self.ranked.items():
-            for r in rows:
+            for r in rows if "cap" not in CATEGORIES[slug] else []:
                 self.ranks_of[r["id"]].append({"slug": slug, "rank": r["position"], "score": r["category_score"],
                                                "title": CATEGORIES[slug]["title"], "path": category_path(slug)})
         for v in self.ranks_of.values():
@@ -152,7 +154,7 @@ class Catalog:
         for p in self.phones.values():
             v = p["_verdict"]
             seen[p["path"]] = [p["display_name"], p["status"], p["_specs"], p["price_usd"], [p[f"{a}_score"] for a in ("overall", *AXES)],
-                               [v["verdict"], v["skip_if"], v["give_up"]] if v else None]
+                               [v["verdict"], v["skip_if"], v["give_up"]] if v else None, self.texts.get(p["id"])]
         for slug, rows in self.ranked.items():
             seen[category_path(slug)] = [[r["id"], r["reason"], r["category_score"], r["tradeoff_line"]] for r in rows]
         for (a, b), c in self.curated.items():
@@ -284,10 +286,11 @@ class Catalog:
         out["_offers"] = offers
         out["_buyable"] = publishable and p["status"] == "available" and any(o["_fresh"] for o in offers)
         out["_publishable"] = publishable
-        out["_indexable"] = not settings.preview and any(
+        out["_indexable"] = not settings.preview and sc is not None and any(
             r and r["publishable"] and r["specs_verified"] and r["has_verdict"] for r in ready)
         out["_verdict"] = verdict
         out["_not_for"] = (verdict["skip_if"].strip().rstrip(".") if verdict else None) or worst
+        out["_text"] = self.texts.get(pid) or {}
         out["_specs"] = self._sheet(p, facts, chips, eu, variants)
         out["_hay"] = f"{name} {out['chipset'] or ''}".lower()
         return out
@@ -373,33 +376,48 @@ class Catalog:
 
     # ── lists ───────────────────────────────────────────────────────────────
 
+    def _lists(self) -> dict[str, list[dict]]:
+        """Every published list. A budget list that repeats its parent, or is too short, is left out."""
+        ranked: dict[str, list[dict]] = {}
+        for slug, cfg in CATEGORIES.items():
+            rows = self._rank(slug)
+            if cfg.get("optional") and len(rows) < MIN_BUDGET_PHONES:
+                continue
+            parent = cfg.get("parent")
+            if parent and len({r["id"] for r in rows[:5]} - {r["id"] for r in ranked[parent][:5]}) < MIN_NEW_IN_TOP_FIVE:
+                continue
+            ranked[slug] = rows
+        return ranked
+
     def _rank(self, slug: str) -> list[dict]:
         cfg = CATEGORIES[slug]
         if self.pages.get(slug):
-            rows = [(self.phones[b["phone_id"]], self.phones[b["phone_id"]]["_value"], b) for b in self.pages[slug]]
+            rows = [(self.phones[b["phone_id"]], b) for b in self.pages[slug]]
         else:
             oldest = time.time() - 3 * 31_557_600
-            found = [(p, cfg["score"](p), None) for p in self.phones.values()
+            found = [p for p in self.phones.values()
                      if p["_buyable"] and p["overall_score"] is not None and (p["release_ts"] or 0) >= oldest and cfg["match"](p)]
-            found.sort(key=lambda r: (-r[1], -r[0]["_value"], r[0]["id"]))
-            rows, seen = [], defaultdict(int)
-            for r in found:
-                seen[r[0]["brand_slug"]] += 1
-                if seen[r[0]["brand_slug"]] <= 2:
-                    rows.append(r)
+            rows = [(p, None) for p in cap_brands(order(found, cfg["score"]))]
         out = []
-        for n, (p, value, pick) in enumerate(rows, 1):
-            out.append({**self.card(p), "category_score": p["overall_score"] if cfg.get("show_overall") else round(value / 10, 1), "category_rank": n, "position": n,
+        for n, (p, pick) in enumerate(rows, 1):
+            out.append({**self.card(p), "category_score": p[cfg["shows"]], "category_rank": n, "position": n,
                         "metric": cfg["reason"](p), "reason": cfg["reason"](p), "breakdown": None,
                         "tradeoff_line": pick["give_up"] if pick else None, "summary": self._summary(p)})
         return out
 
+    def budgets(self, slug: str) -> list[dict]:
+        """The budget buttons of a list: its own published price versions, with the list itself marked."""
+        parent = CATEGORIES[slug].get("parent", slug)
+        rows = [{"cap": cap, "path": category_path(f"{parent}-under-{cap}"), "current": slug == f"{parent}-under-{cap}"}
+                for cap in BUDGETS if f"{parent}-under-{cap}" in self.ranked]
+        return [{"cap": None, "path": category_path(parent), "current": slug == parent}, *rows] if rows else []
+
     @staticmethod
     def _summary(p: dict) -> str | None:
-        return p["_verdict"]["verdict"] if p["_verdict"] else None
+        return p["_verdict"]["verdict"] if p["_verdict"] else p["_text"].get("verdict") or None
 
     def category_indexable(self, slug: str) -> bool:
-        return not settings.preview and len(self.ranked[slug]) >= MIN_RANKED_INDEXABLE
+        return not settings.preview and len(self.ranked.get(slug, [])) >= MIN_RANKED_INDEXABLE
 
     def _pairs(self, compares: list[dict]) -> list[dict]:
         """Pairs people really compared, then the ones with a written verdict. Never filled with guesses."""
@@ -437,7 +455,7 @@ class Catalog:
         for slug, phones in groups.items():
             prices = [p["price_usd"] for p in phones if p["price_usd"]]
             batteries = [p["battery_capacity"] for p in phones if p["battery_capacity"]]
-            best = max((p for p in phones if p["overall_score"] is not None), key=lambda p: p["_value"], default=None)
+            best = next(iter(order([p for p in phones if p["overall_score"] is not None], lambda p: (p["overall_score"],))), None)
             out.append({
                 "brand": phones[0]["brand"], "brand_slug": slug, "path": f"/brands/{slug}", "phone_count": len(phones),
                 "min_price": min(prices, default=None), "max_price": max(prices, default=None),
@@ -451,7 +469,7 @@ class Catalog:
 
     # ── shapes ──────────────────────────────────────────────────────────────
 
-    MINI = ("id", "brand", "brand_slug", "name", "slug", "full_slug", "display_name", "main_image_url", "price_usd",
+    MINI = ("id", "brand", "brand_slug", "name", "slug", "full_slug", "display_name", "main_image_url", "price_usd", "newer_ids",
             "price_basis", "price_region", "price_local", "tier", "tier_label", "overall_score", "path", "stage", "release_date_full")
 
     def mini(self, p: dict) -> dict:
@@ -474,7 +492,8 @@ class Catalog:
             "analysis": {"reasoning": v["verdict"], "strengths": [], "weaknesses": [v["give_up"]], "model_version": None,
                          "scored_at": v["updated_at"]} if v else None,
             "categories": self.ranks_of.get(p["id"], []),
-            "insights": {"best_for": p["best_for"], "not_for_if": p["_not_for"], "tags": [], "summary": None},
+            "insights": {"best_for": p["best_for"], "not_for_if": p["_not_for"], "tags": [], "summary": p["_text"].get("verdict") or None,
+                         "buy_if": p["_text"].get("buy_if") or [], "skip_if": p["_text"].get("skip_if") or []},
             "seo": {"indexable": p["_indexable"], "allow_rating_markup": False, "aggregate_offer": {
                 "@type": "Offer", "priceCurrency": "USD", "price": min(o["usd"] for o in live),
                 "availability": "https://schema.org/InStock"} if live else None},
@@ -534,7 +553,8 @@ class Catalog:
         scored = [p for p in phones if p["overall_score"] is not None]
         if len(phones) < 2 or len(scored) < len(phones):
             return None
-        return min(scored, key=lambda p: (-p["overall_score"], p["price_usd"] or float("inf"), p["id"]))["id"]
+        here = {p["id"] for p in phones}
+        return min(scored, key=lambda p: (-p["overall_score"], bool(here & set(p["newer_ids"])), p["price_usd"] or float("inf"), p["id"]))["id"]
 
     def compare(self, phones: list[dict], region: str | None = None) -> dict:
         def lead(values: list[float | None], margin: float) -> int | None:
@@ -544,9 +564,6 @@ class Catalog:
             return phones[order[0]]["id"] if round(values[order[0]] - values[order[1]], 4) >= margin else None
 
         winners = {a: lead([p[f"{a}_score"] for p in phones], MARGIN) for a in AXES}
-        hours = [p["_detail"]["eu_battery_hours"] for p in phones]
-        if all(h is not None for h in hours):
-            winners["battery"] = lead(hours, 1)
         winners |= {"value": None, "durability": None}
         wins = [{"phone_id": p["id"], "display_name": p["display_name"], "wins": [a for a, i in winners.items() if i == p["id"]]} for p in phones]
         wins = sorted((w for w in wins if w["wins"]), key=lambda w: -len(w["wins"]))
@@ -583,7 +600,7 @@ class Catalog:
     # ── hub pages ───────────────────────────────────────────────────────────
 
     def tile(self, slug: str) -> dict | None:
-        rows = self.ranked[slug]
+        rows = self.ranked.get(slug)
         return {"slug": slug, "title": CATEGORIES[slug]["title"], "path": category_path(slug), "ranked_count": len(rows),
                 "indexable": self.category_indexable(slug), "top_phone": rows[0]} if rows else None
 
@@ -607,12 +624,14 @@ class Catalog:
             "slug": slug, "title": page[0]["title"] if page else cfg["title"],
             "description": page[0]["intro"] if page else cfg["description"], "path": category_path(slug),
             "ranked_count": len(self.ranked[slug]), "shown": len(rows), "indexable": self.category_indexable(slug), "crowded": False,
+            "parent": cfg.get("parent"), "budgets": self.budgets(slug),
             "phones": rows, "buy": buy, "top_weakness": rows[0]["tradeoff_line"] if rows else None, "alias_of": alias,
             "updated_at": self.dates[category_path(slug)],
             "next_steps": steps([
                 step("category.compare_top", "compare", f"Compare #1 {rows[0]['display_name']} vs #2 {rows[1]['display_name']}",
                      compare_path([rows[0]["full_slug"], rows[1]["full_slug"]]), self.mini(self.phones[rows[0]["id"]])) if len(rows) > 1 else None,
-                step("category.price_cap", "category", CATEGORIES[band]["title"], category_path(band)) if band and band != slug else None,
+                step("category.price_cap", "category", CATEGORIES[band]["title"], category_path(band))
+                if band and band != slug and band in self.ranked and "cap" not in cfg else None,
                 step("category.top_brand", "brand", f"More from {rows[0]['brand']}", f"/brands/{rows[0]['brand_slug']}") if rows else None,
                 step("category.pick", "pick", "Not sure? Help me pick", "/phone-finder"),
                 step("category.hub", "hub", "All best-of lists", "/best"),

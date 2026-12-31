@@ -30,6 +30,10 @@ QUERIES: dict[str, str] = {
     "scores": """SELECT s.phone_id, s.market, s.value, s.inputs, s.computed_at FROM scores s
                   WHERE s.kind = 'absolute' AND s.formula_version =
                         (SELECT version FROM formula_versions WHERE approved_at IS NOT NULL ORDER BY approved_at DESC LIMIT 1)""",
+    # The verdict and reasons written with the current scores.
+    "texts": """SELECT phone_id, result->>'verdict' AS verdict, result->'buy_if' AS buy_if, result->'skip_if' AS skip_if
+                  FROM ai_scores WHERE version =
+                       (SELECT version FROM formula_versions WHERE approved_at IS NOT NULL ORDER BY approved_at DESC LIMIT 1)""",
     "readiness": "SELECT * FROM phone_readiness",
     "curated": "SELECT phone_a, phone_b, intro, verdict, updated_at FROM compare_curated WHERE status = 'published'",
     "best_pages": """SELECT b.slug, b.market, b.title, b.intro, b.updated_at, k.phone_id, k.position, k.give_up
